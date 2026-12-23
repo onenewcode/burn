@@ -1298,6 +1298,8 @@ version 14).
   ([#6394](https://github.com/tracel-ai/burn/pull/6394)) [@EthanAlmloff](https://github.com/EthanAlmloff)
 
 - Speed up CubeCL `conv_transpose3d` and reduce Flex `conv2d` memory use and layout conversions.
+  Flex also parallelizes NCHW convolutions across batches and channel groups with Rayon,
+  sharing the im2col memory budget across tasks.
   ([#5793](https://github.com/tracel-ai/burn/pull/5793),
   [#6075](https://github.com/tracel-ai/burn/pull/6075))
 

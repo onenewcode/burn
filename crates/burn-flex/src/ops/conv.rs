@@ -7,8 +7,8 @@
 //!
 //! Optimizations:
 //! - Tiled im2col: Process output in tiles for better cache usage and parallelism
-//! - NHWC layout: Convert to channels-last for cache-friendly access
-//! - Nested parallelism: Batch and tile dimensions run in parallel via rayon
+//! - NCHW im2col: Share the column buffer budget across independent batches and groups
+//! - 3D im2col: Convert to channels-last and parallelize over batches and tiles
 //! - 1x1 fast path: Skip im2col for pointwise convolutions
 //! - Depthwise fast path: For canonical depthwise (groups == c_in == c_out,
 //!   channels_per_group == 1), skip NHWC conversion, im2col, and gemm entirely.
@@ -572,8 +572,7 @@ fn conv_output<
     )
 }
 
-/// Upper bound on the im2col buffer, in elements (16 MiB of f32). Larger outputs are
-/// processed in tiles of output positions so memory stays bounded for big images.
+/// Shared im2col budget in elements (16 MiB of f32), with a minimum of one column.
 const IM2COL_MAX_ELEMS: usize = 4 * 1024 * 1024;
 
 /// 2D convolution on NCHW data: im2col + GEMM per (batch, group, tile of output positions).
@@ -604,93 +603,119 @@ where
     let in_plane = in_h * in_w;
 
     let mut output = vec![zero; batch * c_out * spatial_out];
-    if spatial_out == 0 || col_len == 0 || c_out_group == 0 {
+    if output.is_empty() || col_len == 0 || c_out_group == 0 {
         return output;
     }
 
-    let tile = (max_col_elems / col_len).clamp(1, spatial_out);
-    // [col_len, tile], reused for every (batch, group, tile)
-    let mut col = vec![zero; col_len * tile];
-
-    for b in 0..batch {
-        for g in 0..groups {
-            let x_group = &x[(b * c_in + g * c_in_group) * in_plane..][..c_in_group * in_plane];
-            let w_group = &w[g * c_out_group * col_len..][..c_out_group * col_len];
-            let out_group = &mut output[(b * c_out + g * c_out_group) * spatial_out..]
-                [..c_out_group * spatial_out];
-
-            for start in (0..spatial_out).step_by(tile) {
-                let n = tile.min(spatial_out - start);
-                let col = &mut col[..col_len * n];
-
-                let fill_row = |row_idx: usize, row: &mut [T]| {
-                    let c = row_idx / (kernel_h * kernel_w);
-                    let kh = (row_idx / kernel_w) % kernel_h;
-                    let kw = row_idx % kernel_w;
-                    im2col_nchw_row(
-                        row,
-                        start,
-                        &x_group[c * in_plane..][..in_plane],
-                        [in_h, in_w],
-                        out_w,
-                        [kh * dilation_h, kw * dilation_w],
-                        [stride_h, stride_w],
-                        [pad_h, pad_w],
-                    );
-                };
-
-                #[cfg(feature = "rayon")]
-                {
-                    use rayon::prelude::*;
-                    // Batch short rows (late layers) so each task copies a useful amount
-                    let rows_per_task = (32 * 1024 / n).max(1);
-                    col.par_chunks_mut(n * rows_per_task)
-                        .enumerate()
-                        .for_each(|(task, rows)| {
-                            for (i, row) in rows.chunks_mut(n).enumerate() {
-                                fill_row(task * rows_per_task + i, row);
-                            }
-                        });
-                }
-                #[cfg(not(feature = "rayon"))]
-                for (row_idx, row) in col.chunks_mut(n).enumerate() {
-                    fill_row(row_idx, row);
-                }
-
-                #[cfg(feature = "rayon")]
-                let parallelism = if c_out_group * n * col_len >= 32 * 32 * 32 {
-                    gemm::Parallelism::Rayon(0)
-                } else {
-                    gemm::Parallelism::None
-                };
-                #[cfg(not(feature = "rayon"))]
-                let parallelism = gemm::Parallelism::None;
-
-                // out_group[:, start..start + n] = w_group[c_out_group, col_len] @ col[col_len, n]
-                unsafe {
-                    gemm::gemm(
-                        c_out_group,
-                        n,
-                        col_len,
-                        out_group[start..].as_mut_ptr(),
-                        1,
-                        spatial_out as isize,
-                        false,
-                        w_group.as_ptr(),
-                        1,
-                        col_len as isize,
-                        col.as_ptr(),
-                        1,
-                        n as isize,
-                        zero,
-                        T::from_elem(1.0f32),
-                        false,
-                        false,
-                        false,
-                        parallelism,
-                    );
-                }
+    let max_columns = (max_col_elems / col_len).max(1);
+    #[cfg(feature = "rayon")]
+    let (group_workers, parallelism) =
+        if output.len().saturating_mul(col_len) < super::PARALLEL_THRESHOLD {
+            (1, gemm::Parallelism::None)
+        } else {
+            let workers = rayon::current_num_threads().min(batch * groups);
+            if workers > 1 && workers <= max_columns && c_out.is_multiple_of(groups) {
+                (workers, gemm::Parallelism::None)
+            } else {
+                (1, gemm::Parallelism::Rayon(0))
             }
+        };
+    #[cfg(not(feature = "rayon"))]
+    let (group_workers, parallelism) = (1, gemm::Parallelism::None);
+
+    let tile = spatial_out.min(max_columns / group_workers);
+    // Avoid splitting the same output row across tiles when a full row fits.
+    let tile = match tile / out_w {
+        0 => tile,
+        rows => rows * out_w,
+    };
+
+    let process_group = |batch_idx: usize, group: usize, out_group: &mut [T], col: &mut [T]| {
+        let input_start = (batch_idx * c_in + group * c_in_group) * in_plane;
+        let x_group = &x[input_start..][..c_in_group * in_plane];
+        let w_group = &w[group * c_out_group * col_len..][..c_out_group * col_len];
+
+        for start in (0..spatial_out).step_by(tile) {
+            let n = tile.min(spatial_out - start);
+            let col = &mut col[..col_len * n];
+
+            let fill_row = |(row_idx, row): (usize, &mut [T])| {
+                let c = row_idx / (kernel_h * kernel_w);
+                let kh = (row_idx / kernel_w) % kernel_h;
+                let kw = row_idx % kernel_w;
+                im2col_nchw_row(
+                    row,
+                    start,
+                    &x_group[c * in_plane..][..in_plane],
+                    [in_h, in_w],
+                    out_w,
+                    [kh * dilation_h, kw * dilation_w],
+                    [stride_h, stride_w],
+                    [pad_h, pad_w],
+                );
+            };
+
+            match parallelism {
+                #[cfg(feature = "rayon")]
+                gemm::Parallelism::Rayon(_) => {
+                    use rayon::prelude::*;
+                    col.par_chunks_mut(n)
+                        .with_min_len((32 * 1024 / n).max(1))
+                        .enumerate()
+                        .for_each(fill_row);
+                }
+                _ => col.chunks_mut(n).enumerate().for_each(fill_row),
+            }
+
+            // out_group[:, start..start + n] = w_group[c_out_group, col_len] @ col[col_len, n]
+            unsafe {
+                gemm::gemm(
+                    c_out_group,
+                    n,
+                    col_len,
+                    out_group[start..].as_mut_ptr(),
+                    1,
+                    spatial_out as isize,
+                    false,
+                    w_group.as_ptr(),
+                    1,
+                    col_len as isize,
+                    col.as_ptr(),
+                    1,
+                    n as isize,
+                    zero,
+                    T::from_elem(1.0f32),
+                    false,
+                    false,
+                    false,
+                    parallelism,
+                );
+            }
+        }
+    };
+
+    let group_len = c_out_group * spatial_out;
+    #[cfg(feature = "rayon")]
+    if group_workers > 1 {
+        use rayon::prelude::*;
+        output
+            .par_chunks_exact_mut(group_len)
+            .enumerate()
+            .for_each_init(
+                || vec![zero; col_len * tile],
+                |col, (index, out_group)| {
+                    process_group(index / groups, index % groups, out_group, col)
+                },
+            );
+        return output;
+    }
+
+    let mut col = vec![zero; col_len * tile];
+    for batch_idx in 0..batch {
+        for group in 0..groups {
+            let offset = (batch_idx * c_out + group * c_out_group) * spatial_out;
+            let out_group = &mut output[offset..][..group_len];
+            process_group(batch_idx, group, out_group, &mut col);
         }
     }
     output
@@ -3269,36 +3294,44 @@ mod tests {
         assert_non_finite_padding_pattern(&depthwise[..16]);
         assert!(depthwise[16..].iter().all(|value| value.is_finite()));
     }
-    // NCHW im2col path: tiling must not change results
 
     #[test]
     fn test_conv2d_im2col_nchw_tiled_matches_untiled() {
-        // A tiny im2col budget forces many tiles, including ones that start mid-row
-        let (c_in, c_out, h, w) = (3, 5, 9, 11);
-        let x: Vec<f32> = (0..2 * c_in * h * w)
-            .map(|i| (i % 13) as f32 - 6.0)
-            .collect();
-        let wt: Vec<f32> = (0..c_out * c_in * 9)
-            .map(|i| (i % 7) as f32 * 0.1)
-            .collect();
+        let (batch, groups, h, w) = (2, 3, 9, 11);
+        let (c_in_group, c_out) = (8, 72);
+        let c_in = c_in_group * groups;
+        let col_len = c_in_group * 3 * 3;
+        let x = seeded_vec_f32(batch * c_in * h * w, 701);
+        let wt = seeded_vec_f32(c_out * col_len, 907);
         let run = |budget| {
             conv2d_im2col_nchw(
                 &x,
                 &wt,
-                [2, c_in, h, w],
-                [c_out, c_in, 3, 3],
+                [batch, c_in, h, w],
+                [c_out, c_in_group, 3, 3],
                 [5, 6],
                 [2, 2],
                 [1, 1],
                 [1, 1],
-                1,
+                groups,
                 budget,
             )
         };
+        // Use a fixed pool so that the full buffer and the larger tiles exercise parallel groups.
+        #[cfg(feature = "rayon")]
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        #[cfg(feature = "rayon")]
+        let run = |budget| pool.install(|| run(budget));
+
         let full = run(usize::MAX);
-        for budget in [27, 27 * 4, 27 * 7] {
-            // Tile width changes the GEMM summation order, so allow rounding differences
-            for (i, (a, e)) in run(budget).iter().zip(&full).enumerate() {
+        // A one-column buffer forces serial groups. Four-column tiles end mid-row.
+        for budget in [col_len - 1, col_len * 13] {
+            let tiled = run(budget);
+            assert_eq!(tiled.len(), full.len());
+            for (i, (a, e)) in tiled.iter().zip(&full).enumerate() {
                 assert!(
                     (a - e).abs() < 1e-4,
                     "budget {budget}, index {i}: {a} != {e}"
