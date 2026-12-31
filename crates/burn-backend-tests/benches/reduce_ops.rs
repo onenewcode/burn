@@ -2,7 +2,11 @@
 //!
 //! Run with:
 //! ```bash
-//! cargo bench --bench reduce_ops --features simd
+//! # From crates/burn-backend-tests, filter to Top-K and measure latency.
+//! RAYON_NUM_THREADS=4 cargo bench-flex --features flex-simd,flex-rayon,bench-disable-alloc \
+//!     --bench reduce_ops -- topk --threads 1 --sample-count 51 --sample-size 1 --timer os
+//! Compare each operation with its `*_full_sort` reference at the same shape and k.
+//! Omit `bench-disable-alloc` in a separate single-thread run to measure allocations.
 //! ```
 
 #[path = "common/mod.rs"]
@@ -147,6 +151,158 @@ macro_rules! bench_backend {
                 fn s_1024x1024_dim1(bencher: Bencher) {
                     let t = make_tensor_2d(1024, 1024);
                     bencher.bench_synced(|| t.clone().argmax(1));
+                }
+            }
+
+            #[divan::bench_group(name = "topk")]
+            mod topk {
+                use super::*;
+                use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
+
+                // (rows, columns, k), including medium and nearly full prefixes.
+                const CASES: &[(usize, usize, usize)] = &[
+                    (256, 1024, 1),
+                    (256, 1024, 8),
+                    (256, 1024, 128),
+                    (256, 1024, 511),
+                    (256, 1024, 512),
+                    (256, 1024, 513),
+                    (256, 1024, 681),
+                    (256, 1024, 682),
+                    (256, 1024, 683),
+                    (256, 1024, 767),
+                    (256, 1024, 768),
+                    (256, 1024, 769),
+                    (256, 1024, 1023),
+                    (8, 8192, 1),
+                    (8, 8192, 64),
+                    (8, 8192, 1024),
+                    (8, 128000, 5),
+                ];
+
+                fn shuffled(rows: usize, cols: usize, distinct: usize) -> Tensor<2> {
+                    let mut rng = StdRng::seed_from_u64(42);
+                    let mut data: Vec<_> =
+                        (0..rows * cols).map(|i| (i % distinct) as f32).collect();
+                    for row in data.chunks_exact_mut(cols) {
+                        row.shuffle(&mut rng);
+                    }
+                    Tensor::from_data(TensorData::new(data, [rows, cols]), &Default::default())
+                }
+
+                #[divan::bench(args = CASES)]
+                fn values(bencher: Bencher, (rows, cols, k): (usize, usize, usize)) {
+                    let t = shuffled(rows, cols, cols);
+                    bencher.bench_synced(|| t.clone().topk(k, 1));
+                }
+
+                #[divan::bench(args = CASES)]
+                fn with_indices(bencher: Bencher, (rows, cols, k): (usize, usize, usize)) {
+                    let t = shuffled(rows, cols, cols);
+                    bencher.bench_synced(|| t.clone().topk_with_indices(k, 1));
+                }
+
+                #[divan::bench(args = CASES)]
+                fn indices(bencher: Bencher, (rows, cols, k): (usize, usize, usize)) {
+                    let t = shuffled(rows, cols, cols);
+                    bencher.bench_synced(|| t.clone().argtopk(k, 1));
+                }
+
+                // Include range construction and selection, matching the default
+                // backend implementations before Flex specialized these operations.
+                fn ranks(k: usize) -> Tensor<1, burn_tensor::Int> {
+                    Tensor::arange(0..k as i64, &Default::default())
+                }
+
+                #[divan::bench(args = CASES)]
+                fn values_full_sort(bencher: Bencher, (rows, cols, k): (usize, usize, usize)) {
+                    let t = shuffled(rows, cols, cols);
+                    bencher.bench_synced(|| {
+                        let ranks = ranks(k);
+                        t.clone().sort_descending(1).select(1, ranks)
+                    });
+                }
+
+                #[divan::bench(args = CASES)]
+                fn with_indices_full_sort(
+                    bencher: Bencher,
+                    (rows, cols, k): (usize, usize, usize),
+                ) {
+                    let t = shuffled(rows, cols, cols);
+                    bencher.bench_synced(|| {
+                        let ranks = ranks(k);
+                        let (values, indices) = t.clone().sort_descending_with_indices(1);
+                        (values.select(1, ranks.clone()), indices.select(1, ranks))
+                    });
+                }
+
+                #[divan::bench(args = CASES)]
+                fn indices_full_sort(bencher: Bencher, (rows, cols, k): (usize, usize, usize)) {
+                    let t = shuffled(rows, cols, cols);
+                    bencher.bench_synced(|| {
+                        let ranks = ranks(k);
+                        t.clone().argsort_descending(1).select(1, ranks)
+                    });
+                }
+
+                #[divan::bench(args = CASES)]
+                fn with_indices_backward(bencher: Bencher, (rows, cols, k): (usize, usize, usize)) {
+                    let t = shuffled(rows, cols, cols).autodiff().require_grad();
+                    bencher.bench_synced(|| {
+                        let (values, indices) = t.clone().topk_with_indices(k, 1);
+                        (values.backward(), indices)
+                    });
+                }
+
+                #[divan::bench(args = CASES)]
+                fn with_indices_backward_full_sort(
+                    bencher: Bencher,
+                    (rows, cols, k): (usize, usize, usize),
+                ) {
+                    let t = shuffled(rows, cols, cols).autodiff().require_grad();
+                    bencher.bench_synced(|| {
+                        let ranks = Tensor::<1, burn_tensor::Int>::arange(0..k as i64, &t.device());
+                        let (values, indices) = t.clone().sort_descending_with_indices(1);
+                        let values = values.select(1, ranks.clone());
+                        let indices = indices.select(1, ranks);
+                        (values.backward(), indices)
+                    });
+                }
+
+                const TIED_K: &[usize] = &[1, 64, 1024, 4096];
+
+                #[divan::bench(args = TIED_K)]
+                fn values_with_ties(bencher: Bencher, k: usize) {
+                    let t = shuffled(8, 8192, 8);
+                    bencher.bench_synced(|| t.clone().topk(k, 1));
+                }
+
+                #[divan::bench(args = TIED_K)]
+                fn with_ties(bencher: Bencher, k: usize) {
+                    let t = shuffled(8, 8192, 8);
+                    bencher.bench_synced(|| t.clone().topk_with_indices(k, 1));
+                }
+
+                #[divan::bench(args = TIED_K)]
+                fn indices_with_ties(bencher: Bencher, k: usize) {
+                    let t = shuffled(8, 8192, 8);
+                    bencher.bench_synced(|| t.clone().argtopk(k, 1));
+                }
+
+                #[divan::bench]
+                fn int_dim0(bencher: Bencher) {
+                    let t = shuffled(1, 8192, 8192).reshape([1024, 8]).int();
+                    bencher.bench_synced(|| t.clone().topk_with_indices(8, 0));
+                }
+
+                #[divan::bench]
+                fn ascending(bencher: Bencher) {
+                    let data = (0..8 * 8192).map(|i| (i % 8192) as f32).collect();
+                    let t = Tensor::<2>::from_data(
+                        TensorData::new(data, [8, 8192]),
+                        &Default::default(),
+                    );
+                    bencher.bench_synced(|| t.clone().topk_with_indices(64, 1));
                 }
             }
 

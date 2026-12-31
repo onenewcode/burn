@@ -1156,6 +1156,28 @@ impl FloatTensorOps<Flex> for Flex {
         }
     }
 
+    fn float_argtopk(
+        tensor: FloatTensor<Flex>,
+        dim: usize,
+        k: usize,
+        out_dtype: IntDType,
+    ) -> IntTensor<Flex> {
+        crate::ops::topk::argtopk(tensor, dim, k, out_dtype)
+    }
+
+    fn float_topk(tensor: FloatTensor<Flex>, dim: usize, k: usize) -> FloatTensor<Flex> {
+        crate::ops::topk::topk(tensor, dim, k)
+    }
+
+    fn float_topk_with_indices(
+        tensor: FloatTensor<Flex>,
+        dim: usize,
+        k: usize,
+        out_dtype: IntDType,
+    ) -> (FloatTensor<Flex>, IntTensor<Flex>) {
+        crate::ops::topk::topk_with_indices(tensor, dim, k, out_dtype)
+    }
+
     fn float_argmin(
         tensor: FloatTensor<Flex>,
         dim: usize,

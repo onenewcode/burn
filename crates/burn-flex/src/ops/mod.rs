@@ -119,6 +119,7 @@ pub mod reduce;
 pub mod repeat_dim;
 pub mod slice;
 pub mod sort;
+mod topk;
 mod transaction;
 pub mod unary;
 pub mod unfold;

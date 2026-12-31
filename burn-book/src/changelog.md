@@ -38,6 +38,9 @@ See CONTRIBUTING.md#changelog for entry guidance. -->
   ([#6861](https://github.com/tracel-ai/burn/pull/6861))
   [@Ammar-S-Malik](https://github.com/Ammar-S-Malik)
 
+- Autodiff `topk_with_indices` uses the backend's Top-K implementation directly and saves only
+  the selected indices for backward, avoiding a full sort on backends with specialized selection.
+
 #### Backend extensions
 
 Backend extensions run on the remote backend without handwritten remote code: listing `Remote`
@@ -479,6 +482,11 @@ registrations use the same native device. ([#6718](https://github.com/tracel-ai/
 
 - Halve peak memory and speed up Flex CPU `zeros` and `repeat_dim` by allocating the output once.
   ([#6384](https://github.com/tracel-ai/burn/pull/6384))
+
+#### Flex top-k
+
+- Speed up Flex CPU `topk`, `topk_with_indices`, and `argtopk` for small `k` on floating-point
+  and integer tensors while preserving each operation's choice of indices for tied values.
 
 #### Fusion
 

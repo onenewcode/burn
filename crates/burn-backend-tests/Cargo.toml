@@ -154,6 +154,10 @@ name = "int_ops"
 harness = false
 
 [[bench]]
+name = "llm_topk"
+harness = false
+
+[[bench]]
 name = "interpolate_ops"
 harness = false
 

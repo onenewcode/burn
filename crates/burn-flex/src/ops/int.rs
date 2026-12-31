@@ -952,6 +952,15 @@ impl IntTensorOps<Flex> for Flex {
         Flex::int_cast(indices, indices_dtype)
     }
 
+    fn int_argtopk(
+        tensor: IntTensor<Flex>,
+        dim: usize,
+        k: usize,
+        indices_dtype: IntDType,
+    ) -> IntTensor<Flex> {
+        crate::ops::topk::argtopk(tensor, dim, k, indices_dtype)
+    }
+
     fn int_argmin(tensor: IntTensor<Flex>, dim: usize, indices_dtype: IntDType) -> IntTensor<Flex> {
         let indices = crate::ops::reduce::argmin(tensor, dim);
         Flex::int_cast(indices, indices_dtype)
@@ -1262,6 +1271,19 @@ impl IntTensorOps<Flex> for Flex {
 
     fn int_max_dim(tensor: IntTensor<Flex>, dim: usize) -> IntTensor<Flex> {
         crate::ops::reduce::max_dim(tensor, dim)
+    }
+
+    fn int_topk(tensor: IntTensor<Flex>, dim: usize, k: usize) -> IntTensor<Flex> {
+        crate::ops::topk::topk(tensor, dim, k)
+    }
+
+    fn int_topk_with_indices(
+        tensor: IntTensor<Flex>,
+        dim: usize,
+        k: usize,
+        indices_dtype: IntDType,
+    ) -> (IntTensor<Flex>, IntTensor<Flex>) {
+        crate::ops::topk::topk_with_indices(tensor, dim, k, indices_dtype)
     }
 
     fn int_min(tensor: IntTensor<Flex>) -> IntTensor<Flex> {

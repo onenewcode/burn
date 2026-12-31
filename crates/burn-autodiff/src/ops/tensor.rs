@@ -3185,6 +3185,25 @@ impl<B: Backend, C: CheckpointStrategy> FloatTensorOps<Self> for Autodiff<B, C> 
         }
     }
 
+    fn float_topk_with_indices(
+        tensor: FloatTensor<Self>,
+        dim: usize,
+        k: usize,
+        indices_dtype: IntDType,
+    ) -> (FloatTensor<Self>, IntTensor<B>) {
+        let prep = super::sort::SortDim
+            .prepare::<C>([tensor.node()])
+            .compute_bound()
+            .stateful();
+        let shape = tensor.primitive.shape();
+        let (values, indices) = B::float_topk_with_indices(tensor.primitive, dim, k, indices_dtype);
+        let values = match prep {
+            OpsKind::Tracked(prep) => prep.finish((indices.clone(), shape, dim), values),
+            OpsKind::UnTracked(prep) => prep.finish(values),
+        };
+        (values, indices)
+    }
+
     fn float_argmin(tensor: FloatTensor<Self>, dim: usize, out_dtype: IntDType) -> IntTensor<B> {
         B::float_argmin(tensor.primitive, dim, out_dtype)
     }

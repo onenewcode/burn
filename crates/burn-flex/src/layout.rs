@@ -28,22 +28,22 @@ pub(crate) fn contiguous_strides_usize(shape: &Shape) -> Vec<usize> {
 ///
 /// Enumerates all index combinations for dimensions other than `dim`,
 /// mapping the flat `slice_idx` (0..product of non-dim sizes) to the
-/// corresponding starting offset in a contiguous buffer.
-pub(crate) fn slice_base_offset(
+/// corresponding offset relative to the start of the view.
+pub(crate) fn slice_base_offset<S: num_traits::PrimInt>(
     slice_idx: usize,
     shape: &Shape,
-    strides: &[usize],
+    strides: &[S],
     dim: usize,
-) -> usize {
+) -> S {
     let ndims = shape.num_dims();
-    let mut offset = 0;
+    let mut offset = S::zero();
     let mut remaining = slice_idx;
     for d in (0..ndims).rev() {
         if d == dim {
             continue;
         }
         let s = shape[d];
-        offset += (remaining % s) * strides[d];
+        offset = offset + S::from(remaining % s).unwrap() * strides[d];
         remaining /= s;
     }
     offset

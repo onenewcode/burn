@@ -19,7 +19,7 @@ use super::PARALLEL_THRESHOLD;
 
 /// Validate sort dimension and check for empty tensors.
 /// Returns `true` if the tensor is empty (caller should return early).
-fn validate_sort_args(shape: &Shape, dim: usize) -> bool {
+pub(super) fn validate_sort_args(shape: &Shape, dim: usize) -> bool {
     assert!(
         dim < shape.num_dims(),
         "sort: dim {} out of bounds for tensor with {} dimensions",
@@ -33,7 +33,7 @@ fn validate_sort_args(shape: &Shape, dim: usize) -> bool {
         dim,
         dim_size
     );
-    shape.num_elements() == 0
+    shape.as_slice().contains(&0)
 }
 
 /// Sort elements along a dimension, returning the sorted tensor.
